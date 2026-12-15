@@ -159,7 +159,6 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
@@ -280,7 +279,8 @@ pub use profiler::{
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
+    BorderStyle, ContentMask, DrawOrder, ExternalTexture, HitboxId, MonochromeSprite, NativeViewId,
+    PaddedBool32,
     PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
     PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
     quad_depth_scale,

@@ -5973,6 +5973,27 @@ impl Window {
         });
     }
 
+    /// Paint an embedder-owned GPU texture into the scene for the next frame at the current
+    /// z-index, stretched over `bounds` and clipped to the content mask. The texture's colors are
+    /// copied unchanged into the frame, which holds sRGB-encoded values.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub fn paint_external_texture(&mut self, bounds: Bounds<Pixels>, texture: crate::ExternalTexture) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            texture,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(
@@ -7783,6 +7804,14 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// The renderer's GPU device for embedders that draw with it, as a renderer-specific type
+    /// (`gpui_renderer_wgpu::WgpuEmbedding` on Linux, FreeBSD and the web). `None` on other
+    /// renderers and while the device is lost. Fetch it again for each frame: after a device
+    /// recovery it is a different device, and textures from the old one must be recreated.
+    pub fn renderer_device(&self) -> Option<Box<dyn std::any::Any>> {
+        self.platform_window.renderer_device()
     }
 
     /// Perform titlebar double-click action.

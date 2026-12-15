@@ -1032,6 +1032,11 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
+    fn renderer_device(&self) -> Option<Box<dyn std::any::Any>> {
+        let embedding = self.inner.state.borrow().renderer.embedding()?;
+        Some(Box::new(embedding))
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}

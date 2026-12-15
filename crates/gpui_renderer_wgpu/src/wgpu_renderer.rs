@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintSurface, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -133,6 +133,8 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    /// Draws `PaintSurface`s with an embedder's `ExternalTexture`.
+    texture_surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
 
@@ -1029,6 +1031,19 @@ impl WgpuRendererCore {
             &layouts.surfaces,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let texture_surfaces = create_pipeline(
+            "texture_surfaces",
+            "vs_surface",
+            "fs_texture_surface",
+            &layouts.globals,
+            &layouts.surfaces,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
             false,
             &shader_module,
@@ -1044,6 +1059,7 @@ impl WgpuRendererCore {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            texture_surfaces,
             premultiplied_alpha,
         }
     }
@@ -1116,6 +1132,23 @@ impl WgpuRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
         &self.atlas
+    }
+
+    /// The device, queue and frame format for embedders that draw into textures shown with
+    /// [`crate::external_texture`]. `None` once GPU resources have been released.
+    pub fn embedding(&self) -> Option<crate::WgpuEmbedding> {
+        let core = self.core()?;
+        Some(crate::WgpuEmbedding {
+            device: (*core.resources.device).clone(),
+            queue: (*core.resources.queue).clone(),
+            adapter_info: core.adapter_info.clone(),
+            target_format: self
+                .surface_config
+                .view_formats
+                .first()
+                .copied()
+                .unwrap_or(self.surface_config.format),
+        })
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -1606,9 +1639,11 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    // CoreVideo surfaces exist only on Apple platforms; here a surface is an
+                    // embedder's texture.
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_texture_surfaces(&scene.surfaces[range], &mut pass)
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1822,6 +1857,61 @@ impl WgpuRendererCore {
                 instances.as_ptr() as *const u8,
                 std::mem::size_of_val(instances),
             )
+        }
+    }
+
+    /// Draws embedder textures. Each gets a small uniform buffer and bind group per frame;
+    /// surfaces are few (one per embedded viewport), so nothing is cached.
+    #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_variables))]
+    fn draw_texture_surfaces(&self, surfaces: &[PaintSurface], pass: &mut wgpu::RenderPass<'_>) {
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        for surface in surfaces {
+            use wgpu::util::DeviceExt as _;
+
+            let Some(view) = surface.texture.downcast_ref::<wgpu::TextureView>() else {
+                continue;
+            };
+            let resources = self.resources();
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+            };
+            let buffer = resources
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("texture_surface_params"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            // The surfaces layout has two texture slots for luma and chroma; an RGBA texture
+            // fills both and the shader reads only the first.
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("texture_surface_bind_group"),
+                    layout: &resources.bind_group_layouts.surfaces,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                        },
+                    ],
+                });
+            pass.set_pipeline(&resources.pipelines.texture_surfaces);
+            pass.set_bind_group(1, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
         }
     }
 

@@ -1596,3 +1596,10 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
 
     return ycbcr_to_RGB * y_cb_cr;
 }
+
+// An embedder's RGBA texture (`ExternalTexture`), sampled over the unclipped bounds and written
+// unchanged: like the rest of the frame it holds sRGB-encoded colors.
+@fragment
+fn fs_texture_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
+    return blend_color(textureSampleLevel(t_y, s_surface, input.texture_position, 0.0), 1.0);
+}

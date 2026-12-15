@@ -1177,7 +1177,58 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    /// A texture owned by the embedder, drawn by renderers that understand its type.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub texture: ExternalTexture,
 }
+
+/// A GPU texture that the embedder owns and draws itself, shown by GPUI without a copy.
+///
+/// GPUI does not know the texture type: the platform renderer creates the handle (the wgpu
+/// renderer from a `wgpu::TextureView` on the window's own device) and downcasts it when it draws.
+/// A renderer that does not recognise the type skips the surface. The embedder must finish
+/// writing the texture before GPUI draws the frame, e.g. by submitting its work on the same queue.
+#[derive(Clone)]
+pub struct ExternalTexture {
+    texture: Rc<dyn std::any::Any>,
+    size: crate::Size<crate::DevicePixels>,
+}
+
+impl ExternalTexture {
+    /// Wraps a renderer-specific texture handle of the given size in device pixels.
+    pub fn new<T: 'static>(texture: T, size: crate::Size<crate::DevicePixels>) -> Self {
+        Self {
+            texture: Rc::new(texture),
+            size,
+        }
+    }
+
+    /// The texture handle, if it has type `T`.
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.texture.downcast_ref()
+    }
+
+    /// The texture's size in device pixels.
+    pub fn size(&self) -> crate::Size<crate::DevicePixels> {
+        self.size
+    }
+}
+
+impl Debug for ExternalTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalTexture")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ExternalTexture {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.texture, &other.texture)
+    }
+}
+
+impl Eq for ExternalTexture {}
 
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {

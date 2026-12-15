@@ -1512,6 +1512,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    /// The renderer's GPU device for embedders, see [`crate::Window::renderer_device`].
+    fn renderer_device(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
     // Mobile platform methods.

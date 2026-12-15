@@ -2258,6 +2258,11 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().renderer.as_ref()?.gpu_specs()
     }
 
+    fn renderer_device(&self) -> Option<Box<dyn std::any::Any>> {
+        let embedding = self.borrow().renderer.as_ref()?.embedding()?;
+        Some(Box::new(embedding))
+    }
+
     fn play_system_bell(&self) {
         let state = self.borrow();
         let surface = if state.surface_state.toplevel().is_some() {
