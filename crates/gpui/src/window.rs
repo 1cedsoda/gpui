@@ -5959,7 +5959,7 @@ impl Window {
         bounds: Bounds<Pixels>,
         image_buffer: CFRetained<CVPixelBuffer>,
     ) {
-        use crate::PaintSurface;
+        use crate::{PaintSurface, SurfaceContent};
 
         self.invalidator.debug_assert_paint();
 
@@ -5969,7 +5969,7 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            content: SurfaceContent::ImageBuffer(image_buffer),
         });
     }
 
@@ -5978,9 +5978,12 @@ impl Window {
     /// copied unchanged into the frame, which holds sRGB-encoded values.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    pub fn paint_external_texture(&mut self, bounds: Bounds<Pixels>, texture: crate::ExternalTexture) {
-        use crate::PaintSurface;
+    pub fn paint_external_texture(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        texture: crate::ExternalTexture,
+    ) {
+        use crate::{PaintSurface, SurfaceContent};
 
         self.invalidator.debug_assert_paint();
 
@@ -5990,7 +5993,7 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            texture,
+            content: SurfaceContent::Texture(texture),
         });
     }
 
@@ -7807,8 +7810,9 @@ impl Window {
     }
 
     /// The renderer's GPU device for embedders that draw with it, as a renderer-specific type
-    /// (`gpui_renderer_wgpu::WgpuEmbedding` on Linux, FreeBSD and the web). `None` on other
-    /// renderers and while the device is lost. Fetch it again for each frame: after a device
+    /// (`gpui_renderer_wgpu::WgpuEmbedding` with the wgpu renderer: Linux, FreeBSD, the web, and
+    /// macOS and Windows with the `wgpu` feature). `None` on other renderers and while the device
+    /// is lost. Fetch it again for each frame: after a device
     /// recovery it is a different device, and textures from the old one must be recreated.
     pub fn renderer_device(&self) -> Option<Box<dyn std::any::Any>> {
         self.platform_window.renderer_device()

@@ -122,6 +122,22 @@ impl raw_window_handle::HasDisplayHandle for WebDisplaySource {
     }
 }
 
+/// The backend [`WgpuContext::new_with_surface`] tries before loading the others.
+#[cfg(not(target_family = "wasm"))]
+const FIRST_BACKEND: wgpu::Backends = cfg_select! {
+    target_os = "windows" => wgpu::Backends::DX12,
+    target_vendor = "apple" => wgpu::Backends::METAL,
+    _ => wgpu::Backends::VULKAN,
+};
+
+/// The backends a window can be drawn with.
+#[cfg(not(target_family = "wasm"))]
+const NATIVE_BACKENDS: wgpu::Backends = cfg_select! {
+    target_os = "windows" => wgpu::Backends::DX12.union(wgpu::Backends::VULKAN),
+    target_vendor = "apple" => wgpu::Backends::METAL,
+    _ => wgpu::Backends::VULKAN.union(wgpu::Backends::GL),
+};
+
 #[derive(Clone, Copy)]
 pub struct CompositorGpuHint {
     pub vendor_id: u32,
@@ -481,7 +497,10 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+        Self::instance_with_backends(
+            display,
+            wgpu::Backends::from_env().unwrap_or(NATIVE_BACKENDS),
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -506,11 +525,14 @@ impl WgpuContext {
     /// has the Vulkan backend only, and keeps it when adapter selection on it settles on the
     /// adapter that selection on a `VULKAN | GL` instance would have picked:
     ///
-    /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists.
+    /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists,
+    ///   and neither is `WGPU_BACKEND`, which names the backends to use.
     /// - The adapter is a discrete, integrated or "other" GPU. [`Self::sort_adapters`] ranks
     ///   those ahead of or level with a GL adapter, but ranks a virtual GPU behind GL's "other".
     /// - The adapter is the compositor's GPU, when the compositor's GPU is known. GL adapters
     ///   report no device ID, so they never match it.
+    ///
+    /// On Windows the same holds with Direct3D 12 first and Vulkan as the second backend.
     ///
     /// Otherwise it drops that instance and creates the `VULKAN | GL` one. `create_surface`
     /// creates the window's surface on the instance it is given, since a surface can only be
@@ -526,19 +548,16 @@ impl WgpuContext {
     where
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        if Self::device_id_filter().is_none() {
-            let vulkan = Self::instance_with_backends(
-                Some(Box::new(window.clone())),
-                wgpu::Backends::VULKAN,
-            );
-            let attempt = create_surface(&vulkan).and_then(|surface| {
+        if Self::device_id_filter().is_none() && wgpu::Backends::from_env().is_none() {
+            let first = Self::instance_with_backends(Some(Box::new(window.clone())), FIRST_BACKEND);
+            let attempt = create_surface(&first).and_then(|surface| {
                 let context =
-                    Self::new_rejecting_software(vulkan.clone(), &surface, config, compositor_gpu)?;
+                    Self::new_rejecting_software(first.clone(), &surface, config, compositor_gpu)?;
                 Ok((surface, context))
             });
             match attempt {
                 Ok((surface, context))
-                    if vulkan_choice_is_final(
+                    if first_choice_is_final(
                         &context.adapter.get_info(),
                         compositor_gpu.as_ref(),
                     ) =>
@@ -546,11 +565,13 @@ impl WgpuContext {
                     return Ok((surface, context));
                 }
                 Ok((_, context)) => log::info!(
-                    "Vulkan adapter {:?} might not be the best one, trying every backend",
+                    "{FIRST_BACKEND:?} adapter {:?} might not be the best one, trying every backend",
                     context.adapter.get_info().name
                 ),
                 Err(error) => {
-                    log::info!("No hardware Vulkan adapter ({error:#}), trying every backend")
+                    log::info!(
+                        "No hardware {FIRST_BACKEND:?} adapter ({error:#}), trying every backend"
+                    )
                 }
             }
         }
@@ -676,7 +697,8 @@ impl WgpuContext {
     /// 2. Compositor GPU match — the GPU the display server is rendering on
     /// 3. Device type (Discrete > Integrated > Other > Virtual > Cpu).
     ///    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
+    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc., and Dx12 over Vulkan on Windows,
+    ///    where both list the same GPU.
     #[cfg(not(target_family = "wasm"))]
     fn sort_adapters(
         adapters: &mut [wgpu::Adapter],
@@ -710,8 +732,9 @@ impl WgpuContext {
                 wgpu::DeviceType::Cpu => 4,
             };
             let backend_priority: u8 = match info.backend {
-                wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
-                _ => 1,
+                wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
+                wgpu::Backend::Vulkan => u8::from(cfg!(target_os = "windows")),
+                _ => 2,
             };
 
             (
@@ -867,7 +890,7 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
 /// Whether `info`, the adapter chosen from a Vulkan-only instance, is also the one the
 /// selection in [`WgpuContext::sort_adapters`] would choose from a `VULKAN | GL` instance.
 #[cfg(not(target_family = "wasm"))]
-fn vulkan_choice_is_final(
+fn first_choice_is_final(
     info: &wgpu::AdapterInfo,
     compositor_gpu: Option<&CompositorGpuHint>,
 ) -> bool {
@@ -884,8 +907,8 @@ fn vulkan_choice_is_final(
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositorGpuHint, DeviceErrorState, gl_supports_instance_buffers, parse_pci_id,
-        vulkan_choice_is_final,
+        CompositorGpuHint, DeviceErrorState, first_choice_is_final, gl_supports_instance_buffers,
+        parse_pci_id,
     };
 
     #[test]
@@ -964,17 +987,17 @@ mod tests {
             device_id: 0x15bf,
         };
         let integrated = adapter_info(wgpu::DeviceType::IntegratedGpu, 0x1002, 0x15bf);
-        assert!(vulkan_choice_is_final(&integrated, None));
-        assert!(vulkan_choice_is_final(&integrated, Some(&hint)));
+        assert!(first_choice_is_final(&integrated, None));
+        assert!(first_choice_is_final(&integrated, Some(&hint)));
 
         // Another GPU than the compositor's: the hint ranks the compositor's GPU first.
         let other_gpu = adapter_info(wgpu::DeviceType::DiscreteGpu, 0x10de, 0x2684);
-        assert!(vulkan_choice_is_final(&other_gpu, None));
-        assert!(!vulkan_choice_is_final(&other_gpu, Some(&hint)));
+        assert!(first_choice_is_final(&other_gpu, None));
+        assert!(!first_choice_is_final(&other_gpu, Some(&hint)));
 
         // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
         let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
-        assert!(!vulkan_choice_is_final(&virtual_gpu, None));
+        assert!(!first_choice_is_final(&virtual_gpu, None));
     }
 
     #[test]

@@ -1158,7 +1158,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        true
+        self.state.renderer.borrow().supports_subpixel_rendering()
     }
 
     fn set_title(&mut self, title: &str) {
@@ -1290,6 +1290,13 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        if self.state.renderer.borrow_mut().take_needs_full_redraw() {
+            self.state.force_render_pending.set(true);
+        }
+    }
+
+    fn renderer_device(&self) -> Option<Box<dyn std::any::Any>> {
+        self.state.renderer.borrow().device()
     }
 
     #[cfg(feature = "test-support")]

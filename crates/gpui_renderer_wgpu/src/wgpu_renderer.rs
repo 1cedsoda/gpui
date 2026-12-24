@@ -3,7 +3,8 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    ScaledPixels, Scene, Size, SurfaceContent, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -354,6 +355,8 @@ impl WgpuRenderer {
     /// multiple windows. The first window to create a renderer will initialize the
     /// context; subsequent windows will share it.
     ///
+    /// The environment variable `WGPU_BACKEND` (`dx12`, `vulkan`, `gl`) names the backends to use.
+    ///
     /// # Safety
     /// The caller must ensure that the window handle remains valid for the lifetime
     /// of the returned renderer.
@@ -394,7 +397,49 @@ impl WgpuRenderer {
                 (surface, Some(context))
             }
         };
+        Self::from_surface(gpu_context, surface, new_context, config, compositor_gpu)
+    }
 
+    /// Creates a renderer that draws into a `CAMetalLayer`, which the caller hosts in a view.
+    /// `gpu_context` is shared between windows as in [`WgpuRenderer::new`].
+    ///
+    /// The renderer sets the layer's device, pixel format, opacity, color space and drawable size.
+    /// `presentsWithTransaction` stays with the caller and is honored for each frame.
+    ///
+    /// # Safety
+    /// `layer` must point to a `CAMetalLayer` that outlives the returned renderer.
+    #[cfg(target_vendor = "apple")]
+    pub unsafe fn new_for_metal_layer(
+        gpu_context: GpuContext,
+        layer: std::ptr::NonNull<std::ffi::c_void>,
+        config: WgpuSurfaceConfig,
+    ) -> anyhow::Result<Self> {
+        let existing_instance = gpu_context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.instance.clone());
+        let (surface, new_context) = match existing_instance {
+            Some(instance) => (create_layer_surface(&instance, layer)?, None),
+            None => {
+                let instance = WgpuContext::instance(None);
+                let surface = create_layer_surface(&instance, layer)?;
+                let context = WgpuContext::new(instance, &surface, &config, None)?;
+                (surface, Some(context))
+            }
+        };
+        Self::from_surface(gpu_context, surface, new_context, config, None)
+    }
+
+    /// `new_context` is the context that `surface` was selected and configured with, when no
+    /// window had created the shared one yet.
+    #[cfg(not(target_family = "wasm"))]
+    fn from_surface(
+        gpu_context: GpuContext,
+        surface: wgpu::Surface<'static>,
+        new_context: Option<WgpuContext>,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+    ) -> anyhow::Result<Self> {
         let mut ctx_ref = gpu_context.borrow_mut();
         let surface_configured = new_context.is_some();
         let context = match new_context {
@@ -1100,6 +1145,43 @@ impl WgpuRenderer {
         }
     }
 
+    /// Sets how glyph coverage is adjusted, replacing the defaults and `GPUI_FONTS_*`. The
+    /// platform sets it again after a device recovery.
+    pub fn set_rendering_parameters(&mut self, parameters: RenderingParameters) {
+        if let Some(core) = self.core_mut() {
+            core.rendering_params = parameters;
+        }
+    }
+
+    /// Sets the color space the frame's colors are in, if the surface supports it. The platform
+    /// sets it again after a device recovery.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_color_space(&mut self, color_space: wgpu::SurfaceColorSpace) -> anyhow::Result<()> {
+        let supported = {
+            let context = self
+                .context
+                .as_ref()
+                .context("the renderer has no shared context")?
+                .borrow();
+            let context = context.as_ref().context("the GPU context is lost")?;
+            let RendererState::Ready { surface, .. } = &self.state else {
+                anyhow::bail!("the renderer has no surface");
+            };
+            let capabilities = surface.get_capabilities(&context.adapter);
+            color_space.to_color_spaces().is_none_or(|color_space| {
+                capabilities
+                    .color_spaces(self.surface_config.format)
+                    .contains(color_space)
+            })
+        };
+        anyhow::ensure!(supported, "the surface does not support {color_space:?}");
+        self.surface_config.color_space = color_space;
+        if let RendererState::Ready { surface, core } = &self.state {
+            surface.configure(&core.resources.device, &self.surface_config);
+        }
+        Ok(())
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
         let new_alpha_mode = if transparent {
             self.transparent_alpha_mode
@@ -1639,8 +1721,8 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // CoreVideo surfaces exist only on Apple platforms; here a surface is an
-                    // embedder's texture.
+                    // Embedders' textures. CoreVideo image buffers are only drawn by the Metal
+                    // renderer.
                     PrimitiveBatch::Surfaces(range) => {
                         self.draw_texture_surfaces(&scene.surfaces[range], &mut pass)
                     }
@@ -1862,13 +1944,16 @@ impl WgpuRendererCore {
 
     /// Draws embedder textures. Each gets a small uniform buffer and bind group per frame;
     /// surfaces are few (one per embedded viewport), so nothing is cached.
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_variables))]
     fn draw_texture_surfaces(&self, surfaces: &[PaintSurface], pass: &mut wgpu::RenderPass<'_>) {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         for surface in surfaces {
             use wgpu::util::DeviceExt as _;
 
-            let Some(view) = surface.texture.downcast_ref::<wgpu::TextureView>() else {
+            let view = match &surface.content {
+                SurfaceContent::Texture(texture) => texture.downcast_ref::<wgpu::TextureView>(),
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                SurfaceContent::ImageBuffer(_) => None,
+            };
+            let Some(view) = view else {
                 continue;
             };
             let resources = self.resources();
@@ -2332,6 +2417,56 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        let raw_window_handle = window
+            .window_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?
+            .as_raw();
+        let compositor_gpu = self.compositor_gpu;
+        self.recover_surface(
+            |instance| create_surface(instance, raw_window_handle),
+            |config| {
+                WgpuContext::new_with_surface(
+                    window,
+                    |instance| create_surface(instance, raw_window_handle),
+                    config,
+                    compositor_gpu,
+                    true,
+                )
+            },
+        )
+    }
+
+    /// [`WgpuRenderer::recover`] for a renderer of a `CAMetalLayer`.
+    ///
+    /// # Safety
+    /// As for [`WgpuRenderer::new_for_metal_layer`].
+    #[cfg(target_vendor = "apple")]
+    pub unsafe fn recover_for_metal_layer(
+        &mut self,
+        layer: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> anyhow::Result<()> {
+        self.recover_surface(
+            |instance| create_layer_surface(instance, layer),
+            |config| {
+                let instance = WgpuContext::instance(None);
+                let surface = create_layer_surface(&instance, layer)?;
+                let context =
+                    WgpuContext::new_rejecting_software(instance, &surface, config, None)?;
+                Ok((surface, context))
+            },
+        )
+    }
+
+    /// `surface_on` creates the window's surface on a context another window recovered,
+    /// `new_context` creates both when this window is the first.
+    #[cfg(not(target_family = "wasm"))]
+    fn recover_surface(
+        &mut self,
+        surface_on: impl FnOnce(&wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>>,
+        new_context: impl FnOnce(
+            &WgpuSurfaceConfig,
+        ) -> anyhow::Result<(wgpu::Surface<'static>, WgpuContext)>,
+    ) -> anyhow::Result<()> {
         let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
 
         // Check if another window already recovered the context
@@ -2339,10 +2474,6 @@ impl WgpuRenderer {
             .borrow()
             .as_ref()
             .is_none_or(|ctx| ctx.device_lost());
-
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
         let config = WgpuSurfaceConfig {
             size: gpui::Size {
@@ -2366,19 +2497,13 @@ impl WgpuRenderer {
             // may need more time to come back (e.g. after suspend/resume).
             std::thread::sleep(std::time::Duration::from_millis(350));
 
-            let (surface, new_context) = WgpuContext::new_with_surface(
-                window,
-                |instance| create_surface(instance, window_handle.as_raw()),
-                &config,
-                self.compositor_gpu,
-                true,
-            )?;
-            *gpu_context.borrow_mut() = Some(new_context);
+            let (surface, context) = new_context(&config)?;
+            *gpu_context.borrow_mut() = Some(context);
             surface
         } else {
             let ctx_ref = gpu_context.borrow();
             let instance = &ctx_ref.as_ref().unwrap().instance;
-            create_surface(instance, window_handle.as_raw())?
+            surface_on(instance)?
         };
 
         let gpu_context = Rc::clone(gpu_context);
@@ -2946,13 +3071,38 @@ fn create_surface(
     }
 }
 
-struct RenderingParameters {
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
+#[cfg(target_vendor = "apple")]
+fn create_layer_surface(
+    instance: &wgpu::Instance,
+    layer: std::ptr::NonNull<std::ffi::c_void>,
+) -> anyhow::Result<wgpu::Surface<'static>> {
+    // SAFETY: The callers' contract: `layer` is a `CAMetalLayer` that outlives the surface.
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+            layer.as_ptr(),
+        ))
+    }
+    .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
+}
+
+/// How the shaders adjust glyph coverage before blending.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderingParameters {
+    /// As returned by [`gpui::get_gamma_correction_ratios`].
+    pub gamma_ratios: [f32; 4],
+    /// Contrast enhancement of grayscale glyphs; 0 for none.
+    pub grayscale_enhanced_contrast: f32,
+    /// Contrast enhancement of subpixel glyphs; 0 for none.
+    pub subpixel_enhanced_contrast: f32,
 }
 
 impl RenderingParameters {
+    /// Glyph coverage as rasterized, for rasterizers that adjust it themselves (Core Text).
+    pub const UNADJUSTED: Self = Self {
+        gamma_ratios: [0.0; 4],
+        grayscale_enhanced_contrast: 0.0,
+        subpixel_enhanced_contrast: 0.0,
+    };
     fn new() -> Self {
         use std::env;
 

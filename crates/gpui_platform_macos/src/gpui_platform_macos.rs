@@ -12,13 +12,23 @@ mod pasteboard;
 mod quick_look;
 mod system_notifications;
 
+// `wgpu` wins when both renderers are enabled, so that a feature of one crate in a build can ask
+// for a device that embedders can use.
+#[cfg(feature = "wgpu")]
+mod wgpu_layer_renderer;
+#[cfg(all(feature = "metal", not(feature = "wgpu")))]
 use gpui_renderer_metal as renderer;
+#[cfg(feature = "wgpu")]
+use wgpu_layer_renderer as renderer;
+#[cfg(not(any(feature = "metal", feature = "wgpu")))]
+compile_error!("gpui_platform_macos needs a renderer: enable the `metal` or the `wgpu` feature");
 
 /// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
 /// be created on the main thread.
 #[cfg(feature = "font-kit")]
 pub use gpui_platform_apple::AppleTextSystem;
 
+#[cfg(feature = "metal")]
 pub mod metal_renderer {
     pub use gpui_renderer_metal::SurfaceBounds;
 

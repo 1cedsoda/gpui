@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "windows", not(feature = "d3d11")))]
+#![cfg(all(target_os = "windows", not(any(feature = "d3d11", feature = "wgpu"))))]
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -14,7 +14,7 @@ fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
         .context("non-headless construction should fail without d3d11")?;
     assert_eq!(
         error.to_string(),
-        "Windows windowing requires the `d3d11` feature"
+        "Windows windowing requires the `d3d11` or the `wgpu` feature"
     );
     let platform = Rc::new(WindowsPlatform::new(true)?);
     let environment = GraphicalEnvironment::detect();

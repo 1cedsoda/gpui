@@ -21,11 +21,15 @@ path = "tests/native/main.rs"
 harness = false
 
 [features]
-default = ["gpui/default"]
+default = ["gpui/default", "metal"]
+# Windows are drawn by the Metal renderer, or with `wgpu` by the wgpu renderer on Metal, whose
+# device embedders can share (`gpui_renderer_wgpu::WgpuEmbedding`). `wgpu` wins if both are on.
+metal = ["dep:gpui_renderer_metal"]
+wgpu = ["dep:gpui_renderer_wgpu", "dep:objc2-quartz-core"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_metal/bench-support"]
 test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_metal/test-support"]
-headless-renderer = ["gpui/headless-renderer", "gpui_renderer_metal/headless-renderer"]
-runtime_shaders = ["gpui_renderer_metal/runtime_shaders"]
+headless-renderer = ["gpui/headless-renderer", "metal", "gpui_renderer_metal/headless-renderer"]
+runtime_shaders = ["gpui_renderer_metal?/runtime_shaders"]
 font-kit = ["gpui_platform_apple/font-kit"]
 
 [dependencies]
@@ -44,7 +48,8 @@ dispatch2 = { workspace = true, features = ["block2", "objc2"] }
 foreign-types.workspace = true
 futures.workspace = true
 gpui_platform_apple.workspace = true
-gpui_renderer_metal.workspace = true
+gpui_renderer_metal = { workspace = true, optional = true }
+gpui_renderer_wgpu = { workspace = true, optional = true }
 gpui_util.workspace = true
 itertools.workspace = true
 log.workspace = true
@@ -53,6 +58,7 @@ objc2-app-kit = { workspace = true, features = ["objc2-quartz-core", "objc2-unif
 objc2-core-graphics = { workspace = true, features = ["CGColor", "objc2"] }
 objc2-core-video = { workspace = true, features = ["CVHostTime"] }
 objc2-foundation.workspace = true
+objc2-quartz-core = { workspace = true, features = ["CAMetalLayer"], optional = true }
 objc2-uniform-type-identifiers.workspace = true
 objc2-user-notifications.workspace = true
 parking_lot.workspace = true

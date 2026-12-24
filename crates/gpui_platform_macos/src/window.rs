@@ -672,6 +672,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    /// The next frame must be rebuilt and presented, because the last one was not shown.
+    force_render_pending: bool,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -1212,6 +1214,7 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    force_render_pending: false,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -2366,6 +2369,10 @@ impl PlatformWindow for MacWindow {
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         this.renderer.draw(scene);
+        #[cfg(feature = "wgpu")]
+        if this.renderer.take_needs_full_redraw() {
+            this.force_render_pending = true;
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -2420,8 +2427,20 @@ impl PlatformWindow for MacWindow {
         self.0.lock().renderer.sprite_atlas().clone()
     }
 
+    #[cfg(not(feature = "wgpu"))]
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
         None
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
+        self.0.lock().renderer.gpu_specs()
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn renderer_device(&self) -> Option<Box<dyn std::any::Any>> {
+        let embedding = self.0.lock().renderer.embedding()?;
+        Some(Box::new(embedding))
     }
 
     fn debug_state(&self) -> serde_json::Value {
@@ -3691,8 +3710,10 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
             if let Some(mut callback) = lock.request_frame_callback.take() {
                 lock.renderer.set_presents_with_transaction(true);
                 lock.stop_display_link();
+                let force_render = std::mem::take(&mut lock.force_render_pending);
                 drop(lock);
                 callback(RequestFrameOptions {
+                    force_render,
                     signal_at,
                     signal_source: FrameRequestSource::NativeCallback,
                     ..Default::default()
@@ -3823,8 +3844,10 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     if let Some(mut callback) = lock.request_frame_callback.take() {
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
+        let force_render = std::mem::take(&mut lock.force_render_pending);
         drop(lock);
         callback(RequestFrameOptions {
+            force_render,
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
             ..Default::default()
@@ -3853,8 +3876,10 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let force_render = std::mem::take(&mut lock.force_render_pending);
         drop(lock);
         callback(RequestFrameOptions {
+            force_render,
             signal_at,
             signal_source,
             ..Default::default()
@@ -3874,9 +3899,11 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let force_render = std::mem::take(&mut lock.force_render_pending);
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
+        force_render,
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
@@ -3903,9 +3930,11 @@ fn draw_after_input(this: &AnyObject) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let force_render = std::mem::take(&mut lock.force_render_pending);
     drop(lock);
     view_link.clear_pending_wake();
     callback(RequestFrameOptions {
+        force_render,
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,
         ..Default::default()

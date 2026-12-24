@@ -41,13 +41,16 @@ use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
 use crate::dispatcher::ForegroundQueue;
 use crate::display::WindowsDisplay;
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
+#[cfg(any(feature = "d3d11", not(feature = "wgpu")))]
+use crate::graphics::GraphicsSession;
+use crate::graphics::{WINDOWING_REQUIRES_RENDERER, WindowGraphics};
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
-    WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW,
-    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
+    WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
+#[cfg(any(feature = "d3d11", not(feature = "wgpu")))]
+use crate::messages::{WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_GPU_DEVICE_LOST};
 use crate::system_notifications::SystemNotificationState;
 use crate::util::{
     get_window_long, load_cursor, set_window_long, system_appearance,
@@ -55,6 +58,7 @@ use crate::util::{
 };
 use crate::vsync::VSyncProvider;
 use crate::window::{WindowRegistry, WindowResources, WindowsWindowInner};
+#[cfg(not(feature = "wgpu"))]
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
@@ -72,6 +76,10 @@ pub struct WindowsPlatform {
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
+    #[cfg_attr(
+        feature = "wgpu",
+        allow(dead_code, reason = "a setting of the D3D11 renderer")
+    )]
     disable_direct_composition: bool,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
@@ -173,8 +181,8 @@ impl Drop for PowerRequest {
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
         anyhow::ensure!(
-            headless || cfg!(feature = "d3d11"),
-            WINDOWING_REQUIRES_D3D11
+            headless || cfg!(any(feature = "d3d11", feature = "wgpu")),
+            WINDOWING_REQUIRES_RENDERER
         );
         Self::create(headless)
     }
@@ -347,6 +355,16 @@ impl WindowsPlatform {
             .unwrap_or_else(|error| panic!("failed to initialize graphics: {error:#}"));
     }
 
+    #[cfg(feature = "wgpu")]
+    fn attach_gpu(&self) -> Result<()> {
+        let graphics = WindowGraphics::Wgpu(gpui_renderer_wgpu::GpuContext::default());
+        *self.inner.state.graphics.borrow_mut() = Some(graphics);
+        // Each window's renderer notices a lost device when it draws.
+        self.begin_vsync_thread(|| Ok(()));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "wgpu"))]
     fn attach_gpu(&self) -> Result<()> {
         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
         let platform_window: SafeHwnd = self.handle.into();

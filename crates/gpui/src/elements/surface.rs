@@ -15,7 +15,6 @@ pub enum SurfaceSource {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Surface(CFRetained<CVPixelBuffer>),
     /// An embedder-owned GPU texture, see [`Window::paint_external_texture`].
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     Texture(crate::ExternalTexture),
 }
 
@@ -26,7 +25,6 @@ impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl From<crate::ExternalTexture> for SurfaceSource {
     fn from(value: crate::ExternalTexture) -> Self {
         SurfaceSource::Texture(value)
@@ -97,17 +95,9 @@ impl Element for Surface {
         &mut self,
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
-            allow(unused_variables)
-        )]
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
-        #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
-            allow(unused_variables)
-        )]
         window: &mut Window,
         _: &mut App,
     ) {
@@ -122,13 +112,10 @@ impl Element for Surface {
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
             }
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             SurfaceSource::Texture(texture) => {
                 let new_bounds = self.object_fit.get_bounds(bounds, texture.size());
                 window.paint_external_texture(new_bounds, texture.clone());
             }
-            #[allow(unreachable_patterns)]
-            _ => {}
         }
     }
 }
