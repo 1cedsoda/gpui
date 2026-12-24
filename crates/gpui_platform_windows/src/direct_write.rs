@@ -641,18 +641,32 @@ impl DirectWriteState {
                 )
                 .log_err()
         };
-        let mut font = matching_fonts(&font_family_h)?;
         let mut font_family_h = font_family_h;
-        if unsafe { font.GetFontCount() } == 0
-            && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
-        {
-            font = matching_fonts(&wws_family)?;
-            font_family_h = wws_family;
+        let mut references: Vec<IDWriteFontFaceReference> = Vec::new();
+        if let Some(mut font) = matching_fonts(&font_family_h) {
+            if unsafe { font.GetFontCount() } == 0
+                && let Some(wws_family) =
+                    wws_family_for_typographic_family(&fontset, &font_family_h)
+            {
+                font = matching_fonts(&wws_family)?;
+                font_family_h = wws_family;
+            }
+            let count = unsafe { font.GetFontCount() };
+            references.extend(
+                (0..count)
+                    .filter_map(|index| unsafe { font.GetFontFaceReference(index) }.log_err()),
+            );
+        } else {
+            // Wine does not implement matching in a font set.
+            references.extend(first_matching_font(
+                collection,
+                &font_family_h,
+                font_weight_to_dwrite(weight),
+                font_style_to_dwrite(style),
+            ));
         }
-        let total_number = unsafe { font.GetFontCount() };
-        for index in 0..total_number {
+        for font_face_ref in references {
             let res = maybe!({
-                let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
                     Self::generate_font_features(factory, features).log_err()?;
@@ -2000,6 +2014,39 @@ fn merge_unicode_ranges(ranges: &mut Vec<DWRITE_UNICODE_RANGE>) {
         }
     }
     *ranges = merged;
+}
+
+/// The best match of a family by the interface that predates font sets; `None` when the collection
+/// does not have the family.
+fn first_matching_font(
+    collection: &IDWriteFontCollection1,
+    family: &HSTRING,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+) -> Option<IDWriteFontFaceReference> {
+    let mut index = 0;
+    let mut exists = BOOL::default();
+    // SAFETY: The output pointers are valid for the call, and the string is null-terminated.
+    unsafe {
+        collection
+            .FindFamilyName(family, &mut index, &mut exists)
+            .log_err()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        let family: IDWriteFontFamily = collection
+            .cast::<IDWriteFontCollection>()
+            .log_err()?
+            .GetFontFamily(index)
+            .log_err()?;
+        let font = family
+            .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style)
+            .log_err()?;
+        font.cast::<IDWriteFont3>()
+            .log_err()?
+            .GetFontFaceReference()
+            .log_err()
+    }
 }
 
 /// Returns the weight-stretch-style family name of the fonts in `fontset` whose

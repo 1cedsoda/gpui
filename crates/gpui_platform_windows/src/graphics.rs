@@ -5,6 +5,8 @@ use anyhow::Context as _;
 use anyhow::Result;
 use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
 use windows::Win32::Foundation::HWND;
+#[cfg(feature = "wgpu")]
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
 pub(crate) const WINDOWING_REQUIRES_RENDERER: &str =
     "Windows windowing requires the `d3d11` or the `wgpu` feature";
@@ -109,7 +111,12 @@ impl raw_window_handle::HasWindowHandle for RawWindow {
     fn window_handle(
         &self,
     ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
-        let handle = raw_window_handle::Win32WindowHandle::new(self.0);
+        let mut handle = raw_window_handle::Win32WindowHandle::new(self.0);
+        // Vulkan surfaces need the module too.
+        // SAFETY: Querying the running executable's own handle has no preconditions.
+        handle.hinstance = unsafe { GetModuleHandleW(None) }
+            .ok()
+            .and_then(|module| std::num::NonZeroIsize::new(module.0 as isize));
         // SAFETY: The window owns the renderer, which holds this handle, and drops it first.
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(handle.into()) })
     }

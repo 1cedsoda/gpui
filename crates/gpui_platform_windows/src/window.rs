@@ -174,7 +174,7 @@ struct WindowsWindowState {
     hovered: Cell<bool>,
     mouse_tracking: Cell<bool>,
     last_visibility: Cell<Option<WindowVisibility>>,
-    direct_manipulation: DirectManipulationHandler,
+    direct_manipulation: Option<DirectManipulationHandler>,
 
     renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -245,8 +245,10 @@ impl WindowsWindowState {
         let click_state = ClickState::new();
         let caption_button_press = CaptionButtonPress::default();
 
+        // Without it (Wine has only a stub), touchpad gestures arrive as wheel messages.
         let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor)
-            .context("initializing Direct Manipulation")?;
+            .context("initializing Direct Manipulation")
+            .log_err();
 
         Ok(Self {
             frame: Cell::default(),
